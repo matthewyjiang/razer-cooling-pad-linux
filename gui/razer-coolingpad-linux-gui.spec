@@ -25,7 +25,6 @@ BuildRequires:  libxkbcommon-devel
 BuildRequires:  wayland-devel
 BuildRequires:  desktop-file-utils
 Requires:       razer-coolingpad-linux >= %{version}
-Requires:       polkit
 # winit and fontconfig are dlopened, so rpm's dependency generator can't see them.
 Requires:       fontconfig
 Requires:       libwayland-client
@@ -39,8 +38,8 @@ Recommends:     vulkan-loader
 
 %description
 A small window for the Razer Laptop Cooling Pad daemon: live temperature, preset
-picker and a draggable fan-curve editor. Changes are applied through
-pkexec razer-coolingpad.
+picker and a draggable fan-curve editor. Changes go to your own config, which
+the daemon reloads, so nothing needs root.
 
 %prep
 %autosetup

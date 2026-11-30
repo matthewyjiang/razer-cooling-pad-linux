@@ -64,8 +64,12 @@ DEFAULT_CURVE = [
 ]
 
 DEFAULT_POLL_INTERVAL = 3  # seconds
-DEFAULT_CONFIG_PATH = "/etc/razer-coolingpad-linux/config.json"
+# The packaged default, read until a user writes their own config.
+SYSTEM_CONFIG_PATH = "/etc/razer-coolingpad-linux/config.json"
 DEFAULT_CURVE_DIR = "/usr/share/razer-coolingpad-linux/curves"
+# A systemd user unit: the pad's hidraw node is the seat user's (udev `uaccess`), so the
+# daemon runs as that user and nothing here needs root.
+SERVICE = "razer-coolingpad.service"
 
 
 @dataclass
@@ -283,6 +287,10 @@ def generate_sample_config():
     }
 
 
+# json.JSONDecodeError is a ValueError.
+CONFIG_ERRORS = (OSError, ValueError, KeyError, TypeError)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Razer Laptop Cooling Pad fan curve controller"
@@ -366,11 +374,25 @@ def format_curve_points(curve):
     return ", ".join(f"{temp:g}C->{percent:g}%" for temp, percent in curve)
 
 
-def get_curve_dir(config_path):
-    config = Path(config_path or DEFAULT_CONFIG_PATH)
-    if config.parent == Path(DEFAULT_CONFIG_PATH).parent:
-        return Path(DEFAULT_CURVE_DIR)
-    return Path(__file__).resolve().parent / "curves"
+def user_config_path():
+    """This user's config; `preset set` and `apply-config` write it."""
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "razer-coolingpad-linux" / "config.json"
+
+
+def active_config_path(explicit):
+    """The config in effect: `--config`, else the user's, else the system default. The
+    returned file may not exist, in which case the built-in curve applies."""
+    if explicit:
+        return Path(explicit)
+    user = user_config_path()
+    return user if user.exists() else Path(SYSTEM_CONFIG_PATH)
+
+
+def get_curve_dir():
+    """The presets next to the script in a checkout, else the packaged ones."""
+    checkout = Path(__file__).resolve().parent / "curves"
+    return checkout if checkout.is_dir() else Path(DEFAULT_CURVE_DIR)
 
 
 def detect_current_preset(config_path, curve_dir):
@@ -404,14 +426,14 @@ def set_preset(config_path, curve_dir, preset_name):
     if not source.exists():
         raise ValueError(f"unknown preset: {preset_name}")
 
-    install_config(source, config_path)
+    write_config(source.read_bytes(), config_path)
     print(f"Active curve set to {preset_name}.")
-    restart_service_if_active()
+    warn_if_daemon_stopped()
 
 
 def apply_config(config_path, source):
-    """Validate a config file (`-` for stdin), make it the active config, and restart the
-    service. The bytes are read once, so what is validated is what gets installed."""
+    """Validate a config file (`-` for stdin) and make it the active config. The bytes are
+    read once, so what is validated is what gets installed."""
     if source == "-":
         data = sys.stdin.buffer.read()
     else:
@@ -419,11 +441,7 @@ def apply_config(config_path, source):
     parse_config(data.decode("utf-8"))
     write_config(data, config_path)
     print("Active config replaced.")
-    restart_service_if_active()
-
-
-def install_config(source, config_path):
-    write_config(Path(source).read_bytes(), config_path)
+    warn_if_daemon_stopped()
 
 
 def write_config(data, config_path):
@@ -441,21 +459,43 @@ def write_config(data, config_path):
         raise
 
 
-def restart_service_if_active():
+def warn_if_daemon_stopped():
+    """A running daemon picks up config changes by itself; say so when none is running."""
     systemctl = shutil.which("systemctl")
-    if systemctl and Path("/run/systemd/system").exists():
-        service = "razer-coolingpad.service"
-        active = subprocess.run(
-            [systemctl, "is-active", "--quiet", service],
-            check=False,
+    # Root has no user daemon to ask about; writable_config_path already warned.
+    if not systemctl or os.geteuid() == 0:
+        return
+    active = subprocess.run(
+        [systemctl, "--user", "is-active", "--quiet", SERVICE],
+        check=False,
+        stderr=subprocess.DEVNULL,
+    )
+    if active.returncode != 0:
+        print(f"The daemon is not running. Start it with: systemctl --user enable --now {SERVICE}")
+
+
+def writable_config_path(explicit):
+    """Where a config change goes: `--config`, else this user's config."""
+    if explicit:
+        return Path(explicit)
+    path = user_config_path()
+    if os.geteuid() == 0:
+        # Old habits (sudo, pkexec) land here: the daemon runs as the user and won't see it.
+        print(
+            f"Warning: writing {path} as root. The daemon reads the config of the user it "
+            "runs as; run this without sudo or pkexec.",
+            file=sys.stderr,
         )
-        if active.returncode == 0:
-            subprocess.run([systemctl, "restart", service], check=True)
-            print(f"Restarted {service}.")
-        else:
-            print(
-                f"Service is not running. Start it with: sudo systemctl enable --now {service}"
-            )
+    return path
+
+
+def config_stamp(path):
+    """Changes whenever `path` is edited, replaced, created or removed."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return (path, None)
+    return (path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
 def resolve_sensor_paths(config, cli_sensors):
@@ -467,16 +507,15 @@ def resolve_sensor_paths(config, cli_sensors):
     zones = find_thermal_zones()
     sensor_paths = [zone["path"] for zone in zones]
     if not sensor_paths:
-        print("Error: No thermal zones found. Specify --sensor manually.", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError("No thermal zones found. Specify --sensor manually.")
     return sensor_paths
 
 
-def resolve_config(args):
+def resolve_config(args, config_path):
+    """The config at `config_path` (built-in when missing) with the command-line overrides."""
     config = AppConfig(curve=list(DEFAULT_CURVE))
 
-    config_path = args.config or DEFAULT_CONFIG_PATH
-    if Path(config_path).exists():
+    if config_path.exists():
         config = load_config(config_path)
 
     if args.interval is not None:
@@ -525,16 +564,15 @@ def main():
 
     if args.command == "apply-config":
         try:
-            apply_config(args.config or DEFAULT_CONFIG_PATH, args.file)
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError,
-                subprocess.CalledProcessError) as exc:
+            apply_config(writable_config_path(args.config), args.file)
+        except CONFIG_ERRORS as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
         return
 
     if args.command == "preset":
-        config_path = args.config or DEFAULT_CONFIG_PATH
-        curve_dir = get_curve_dir(config_path)
+        config_path = active_config_path(args.config)
+        curve_dir = get_curve_dir()
 
         if args.preset_command == "list":
             print_preset_list(config_path, curve_dir)
@@ -544,24 +582,29 @@ def main():
             return
         if args.preset_command == "set":
             try:
-                set_preset(config_path, curve_dir, args.preset)
-            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                set_preset(writable_config_path(args.config), curve_dir, args.preset)
+            except (OSError, ValueError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 sys.exit(1)
             return
         if args.preset_command == "status":
             args.command = "status"
 
+    # Taken before the load, so an edit landing in between still triggers a reload.
+    stamp = config_stamp(active_config_path(args.config))
     try:
-        config = resolve_config(args)
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        config = resolve_config(args, stamp[0])
+    except CONFIG_ERRORS as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
     dev = open_device()
     if dev is None:
         print("Error: Razer Cooling Pad not found (VID=0x1532, PID=0x0F43).", file=sys.stderr)
-        print("Make sure the pad is connected and you have permissions (try sudo).", file=sys.stderr)
+        print(
+            "Make sure the pad is connected and the udev rule is installed (then replug it).",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     print("Connected to Razer Cooling Pad")
@@ -585,6 +628,7 @@ def main():
         dev.close()
         return
 
+    print(f"Config: {stamp[0]}{'' if stamp[0].exists() else ' (missing; built-in curve)'}")
     print(f"Fan curve active (interval={config.interval}s, hysteresis={config.hysteresis}°C)")
     print(f"Curve points: {config.curve}")
     print(f"Sensors: {config.sensors}")
@@ -603,6 +647,18 @@ def main():
 
     try:
         while running:
+            # Follow config changes (a preset switch, the GUI's Apply) without a restart.
+            current = config_stamp(active_config_path(args.config))
+            if current != stamp:
+                stamp = current
+                try:
+                    config = resolve_config(args, current[0])
+                    # Forget the last speed so the new curve applies now, past the hysteresis.
+                    last_rpm = None
+                    print(f"Reloaded {current[0]}: {format_curve_points(config.curve)}")
+                except CONFIG_ERRORS as exc:
+                    print(f"Error: {exc}; keeping the previous config", file=sys.stderr)
+
             temp = get_max_temp(config.sensors)
             if temp is None:
                 if args.verbose:

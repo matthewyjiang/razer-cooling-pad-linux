@@ -1,26 +1,37 @@
+pre_upgrade() {
+  # Older releases ran the daemon as a system service; stop it so it can't fight the user
+  # one over the pad. pre_upgrade runs while the old unit file still exists, and also stops
+  # one that was started but never enabled.
+  if systemctl is-enabled --quiet razer-coolingpad.service 2>/dev/null \
+    || systemctl is-active --quiet razer-coolingpad.service 2>/dev/null; then
+    echo "==> Stopped the old razer-coolingpad system service; it is a user service now."
+  fi
+  systemctl disable --now razer-coolingpad.service >/dev/null 2>&1 || true
+}
+
 post_install() {
   if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules >/dev/null 2>&1 || true
     udevadm trigger --subsystem-match=hidraw >/dev/null 2>&1 || true
   fi
 
-  cat <<'EOF'
-==> To enable the packaged systemd service, run:
-    sudo systemctl enable --now razer-coolingpad.service
+  cat <<'MSG'
+==> Start the fan curve for your user (no sudo needed):
+    systemctl --user enable --now razer-coolingpad.service
 
-==> A udev rule was installed for the cooling pad.
-    If the device was already plugged in, unplug and replug it.
+==> A udev rule gives the pad to whoever is logged in at the seat.
+    If the device was already plugged in and the service can't find it, replug it.
 
 ==> To switch presets later, run:
     razer-coolingpad preset list
-    sudo razer-coolingpad preset set balanced
+    razer-coolingpad preset set balanced
 
-==> Default config:
-    /etc/razer-coolingpad-linux/config.json
+==> Your config: ~/.config/razer-coolingpad-linux/config.json
+    Default until you change it: /etc/razer-coolingpad-linux/config.json
 
 ==> Example curves:
     /usr/share/razer-coolingpad-linux/curves/
-EOF
+MSG
 }
 
 post_upgrade() {
