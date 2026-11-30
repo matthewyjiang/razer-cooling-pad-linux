@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/matthewyjiang/razer-cooling-pad-linux/compare/v0.3.0...v0.4.0) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* razer-coolingpad.service is now a user unit. Upgrading stops and disables the old system service; enable the new one with `systemctl --user enable --now razer-coolingpad.service`. The udev rule no longer makes the pad world-writable (MODE=0666), only accessible to the logged-in seat user. A GUI package older than this one now conflicts with it.
+
+### Features
+
+* run the daemon as a systemd user service so nothing needs root ([735dafe](https://github.com/matthewyjiang/razer-cooling-pad-linux/commit/735dafedb4228ade489deae2551d6e2ad21cf558))
+
 ## [0.3.0](https://github.com/matthewyjiang/razer-cooling-pad-linux/compare/v0.2.0...v0.3.0) (2026-11-27)
 
 
