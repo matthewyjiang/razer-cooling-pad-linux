@@ -1,17 +1,21 @@
 //! Desktop GUI for the Razer Laptop Cooling Pad: live temperature, a preset picker and a
-//! draggable fan-curve editor. Applying runs `razer-coolingpad` to write the user's config,
-//! which the daemon reloads.
-//! `cargo run` opens the window; `cargo run -- --snap gui.png` renders it headless.
+//! draggable fan-curve editor, plus a tray icon that keeps running when the window closes.
+//! Applying runs `razer-coolingpad` to write the user's config, which the daemon reloads.
+//! `cargo run` opens the window; `-- --tray` starts in the tray only (as the autostart entry
+//! does); `-- --snap gui.png` renders it headless.
 
 #![forbid(unsafe_code)]
 
 mod model;
 mod system;
+mod tray;
 
 use model::{Config, Point, Preset, percent_to_rpm};
 use system::Service;
 use rune::tok::{self, Theme, motion, radius, space, type_};
-use rune::{Align, AppSpec, Color, Cursor, Cx, Drag, El, LineCap, Phase, Shape, TextStyle, Transition, Tx, Waker, canvas, col, el, oklch, row, text};
+use rune::{Align, App, AppSpec, Color, Cursor, Cx, Drag, El, LineCap, Phase, Shape, TextStyle, Transition, Tx, Waker, canvas, col, el, oklch, row, text};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -28,8 +32,10 @@ const FIGURE: TextStyle = TextStyle::new(20.0, 500.0).features("'tnum' 1");
 
 /// What background threads send the UI thread.
 enum Msg {
-    /// Once a second: the hottest sensor, the daemon's state and whether the pad is plugged in.
-    Live { temp: Option<f32>, service: Service, pad: bool },
+    /// Once a second: the hottest sensor, the daemon's state, whether the pad is plugged in,
+    /// and the config file when it parses (it changes under us when the CLI sets a preset),
+    /// read after `applied` reached `generation`.
+    Live { temp: Option<f32>, service: Service, pad: bool, config: Option<Config>, generation: u64 },
     /// A `system::Action` finished.
     Done(Result<String, String>),
 }
@@ -54,9 +60,41 @@ struct State {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     waker: Option<Waker>,
+    /// Counts finished actions, bumped before each `Done` is sent, so a `Live` config read
+    /// before an action wrote its file can't undo it.
+    applied: Arc<AtomicU64>,
+    /// `None` headless, or when there's no session bus.
+    tray: Option<tray::Shown>,
+}
+
+/// What the daemon is doing with the pad, as the window and the tray both show it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Status {
+    /// Before the first check.
+    Checking,
+    Unplugged,
+    Starting,
+    Stopped,
+    /// The daemon drives the pad; the hottest sensor's reading, when one reads.
+    Running(Option<f32>),
 }
 
 impl State {
+    fn status(&self) -> Status {
+        match (self.service, self.pad) {
+            (None, _) => Status::Checking,
+            (Some(_), false) => Status::Unplugged,
+            (Some(Service::Active), true) => Status::Running(self.temp),
+            (Some(Service::Activating), true) => Status::Starting,
+            (Some(Service::Stopped), true) => Status::Stopped,
+        }
+    }
+
+    /// Whether Start is offered: the daemon is stopped with the pad plugged in, and no action runs.
+    fn can_start(&self) -> bool {
+        self.status() == Status::Stopped && !self.busy
+    }
+
     fn active_preset(&self) -> Option<&Preset> {
         self.presets.iter().find(|p| p.config == self.draft)
     }
@@ -65,13 +103,25 @@ impl State {
         self.draft != self.saved
     }
 
+    /// Take `config` as what the daemon runs. An unedited draft follows it, so a preset picked
+    /// in the tray or with the CLI shows in the window too; a held point counts as an edit,
+    /// since its drag indexes the curve it started on.
+    fn set_saved(&mut self, config: Config) {
+        if !self.dirty() && self.grab.is_none() {
+            self.draft = config.clone();
+        }
+        self.saved = config;
+    }
+
     /// Run an action on a thread; its result lands in `poll`.
     fn start(&mut self, action: system::Action) {
         self.busy = true;
         self.notice = None;
-        let (tx, waker) = (self.tx.clone(), self.waker.clone());
+        let (tx, waker, applied) = (self.tx.clone(), self.waker.clone(), self.applied.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Done(system::run(action)));
+            let result = system::run(action);
+            applied.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(Msg::Done(result));
             if let Some(wake) = waker {
                 wake();
             }
@@ -109,20 +159,26 @@ fn init() -> State {
         tx,
         rx,
         waker: None,
+        applied: Arc::default(),
+        tray: None,
     }
 }
 
 /// Starts the once-a-second sensor and service reader. It re-reads the config each time so
 /// it follows the daemon's sensors after an Apply.
 fn setup(s: &mut State, waker: Waker) {
-    let (tx, wake) = (s.tx.clone(), waker.clone());
+    let (tx, wake, applied) = (s.tx.clone(), waker.clone(), s.applied.clone());
     std::thread::spawn(move || {
         loop {
-            let sensors = Config::load(&system::config_path()).ok().and_then(|c| c.sensor_paths());
+            let generation = applied.load(Ordering::SeqCst);
+            let config = Config::load(&system::config_path()).ok();
+            let sensors = config.as_ref().and_then(Config::sensor_paths);
             let msg = Msg::Live {
                 temp: system::max_temp(&sensors.unwrap_or_else(system::thermal_zones)),
                 service: system::service(),
                 pad: system::pad_connected(),
+                config,
+                generation,
             };
             if tx.send(msg).is_err() {
                 break;
@@ -139,23 +195,39 @@ fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
     while let Ok(msg) = s.rx.try_recv() {
         changed = true;
         match msg {
-            Msg::Live { temp, service, pad } => {
+            Msg::Live { temp, service, pad, config, generation } => {
                 s.temp = temp;
                 s.service = Some(service);
                 s.pad = pad;
+                // While an action runs, or when this was read before the last one finished,
+                // the action's own reload in `Done` decides.
+                let current = generation == s.applied.load(Ordering::SeqCst);
+                if !s.busy && current && let Some(config) = config && config != s.saved {
+                    s.set_saved(config);
+                }
             }
             Msg::Done(result) => {
                 s.busy = false;
                 // Re-read the config file; the daemon follows it unless it rejects the file.
                 match Config::load(&system::config_path()) {
-                    Ok(config) => s.saved = config,
+                    Ok(config) => s.set_saved(config),
                     Err(e) => s.notice = Some(Err(e)),
                 }
                 s.notice.get_or_insert(result);
             }
         }
     }
+    if changed {
+        tray::sync(s);
+    }
     changed
+}
+
+/// With a tray, closing the window leaves the app there, unless no tray host would show it.
+fn on_close(_: &mut State, tx: &mut Tx) {
+    if !system::tray_host() {
+        tx.quit();
+    }
 }
 
 /// Colours every part of the view shares. Only the heat ramp is coloured; the rest is ink.
@@ -168,25 +240,37 @@ struct Paint {
 }
 
 impl Paint {
-    /// The heat ramp: steel blue when cool, a muted neutral midway, brick red when hot.
     fn heat(&self, temp: f32) -> Color {
-        // Lightness per stop, tuned so each reads on the theme's background.
-        let (cool, warm, hot) = if self.dark { (0.70, 0.74, 0.66) } else { (0.58, 0.66, 0.56) };
-        let stops = [
-            (35.0, oklch(cool, 0.11, 245.0)),
-            (62.0, oklch(warm, 0.05, 85.0)),
-            (88.0, oklch(hot, 0.17, 30.0)),
-        ];
-        if temp <= stops[0].0 {
-            return stops[0].1;
+        heat(temp, self.dark)
+    }
+}
+
+/// The heat ramp: steel blue when cool, a muted neutral midway, brick red when hot, with
+/// lightness per stop tuned to read on a dark or light background.
+fn heat(temp: f32, dark: bool) -> Color {
+    let (cool, warm, hot) = if dark { (0.70, 0.74, 0.66) } else { (0.58, 0.66, 0.56) };
+    let stops = [
+        (35.0, oklch(cool, 0.11, 245.0)),
+        (62.0, oklch(warm, 0.05, 85.0)),
+        (88.0, oklch(hot, 0.17, 30.0)),
+    ];
+    if temp <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        let ((t0, c0), (t1, c1)) = (w[0], w[1]);
+        if temp <= t1 {
+            return mix(c0, c1, (temp - t0) / (t1 - t0));
         }
-        for w in stops.windows(2) {
-            let ((t0, c0), (t1, c1)) = (w[0], w[1]);
-            if temp <= t1 {
-                return mix(c0, c1, (temp - t0) / (t1 - t0));
-            }
-        }
-        stops[2].1
+    }
+    stops[2].1
+}
+
+/// The speed the daemon commands now, while it runs the pad.
+fn fan_rpm(s: &State) -> Option<u32> {
+    match s.status() {
+        Status::Running(Some(t)) => Some(percent_to_rpm(s.saved.percent_at(t))),
+        _ => None,
     }
 }
 
@@ -230,12 +314,12 @@ fn top_bar(p: Paint, s: &State) -> El {
 }
 
 fn status(p: Paint, s: &State) -> El {
-    let (dot, label) = match (s.service, s.pad) {
-        (None, _) => (p.t.text_secondary, "Checking"),
-        (Some(_), false) => (p.danger, "Pad not connected"),
-        (Some(Service::Active), true) => (oklch(0.7, 0.1, 150.0), "Running"),
-        (Some(Service::Activating), true) => (p.t.text_secondary, "Starting"),
-        (Some(Service::Stopped), true) => (p.t.text_secondary, "Stopped"),
+    let (dot, label) = match s.status() {
+        Status::Checking => (p.t.text_secondary, "Checking"),
+        Status::Unplugged => (p.danger, "Pad not connected"),
+        Status::Running(_) => (oklch(0.7, 0.1, 150.0), "Running"),
+        Status::Starting => (p.t.text_secondary, "Starting"),
+        Status::Stopped => (p.t.text_secondary, "Stopped"),
     };
     let mut status = row()
         .key("service")
@@ -245,7 +329,7 @@ fn status(p: Paint, s: &State) -> El {
         .center_y()
         .child(el().key("dot").size(7.0, 7.0).radius(3.5).fill(dot).a11y_hidden())
         .child(text(label).key("label").font(type_::LABEL).color(p.t.text_secondary).a11y_hidden());
-    if s.service == Some(Service::Stopped) && s.pad && !s.busy {
+    if s.can_start() {
         status = status.child(
             el().key("start")
                 .role("button")
@@ -268,10 +352,7 @@ fn status(p: Paint, s: &State) -> El {
 fn readout(p: Paint, s: &State) -> El {
     let k = rune_kit::Kit::neutral(p.dark);
     let temp = s.temp.map(f32::round);
-    let rpm = match (s.temp, s.service, s.pad) {
-        (Some(t), Some(Service::Active), true) => Some(percent_to_rpm(s.saved.percent_at(t))),
-        _ => None,
-    };
+    let rpm = fan_rpm(s);
     let temp_text = temp.map_or("—".into(), |t| format!("{t:.0}°"));
     let rpm_text = rpm.map_or("—".into(), |r| r.to_string());
     row()
@@ -442,7 +523,9 @@ fn chart(p: Paint, s: &State, [w, h]: [f32; 2]) -> El {
                 .hover(p.t.text.alpha(0.07))
                 .cursor(if dragging { Cursor::Grabbing } else { Cursor::Grab })
                 .on_drag(move |s: &mut State, d: &mut Drag, _| match d.phase {
-                    Phase::Down => s.grab = Some((i, s.draft.curve[i])),
+                    // The curve may have changed since this frame drew point `i` (a preset set
+                    // elsewhere); a press on a point that's gone grabs nothing.
+                    Phase::Down => s.grab = s.draft.curve.get(i).map(|&at| (i, at)),
                     Phase::Move => {
                         if let Some((_, at)) = s.grab {
                             s.draft.move_point(i, at.temp + d.dx / per_deg, at.percent - d.dy / per_pct, TEMP_RANGE);
@@ -531,13 +614,39 @@ fn title_case(name: &str) -> String {
 fn main() {
     // Matches the .desktop file name, so docks show its icon for the window.
     rune::set_app_id("razer-coolingpad-gui");
-    rune::run(AppSpec::<State> {
+    let headless = rune::is_headless();
+    // A second launch (the app menu while it sits in the tray) shows the running one's window.
+    // Debug builds use their own name, so `cargo run` doesn't hand off to an installed copy.
+    let instance = if cfg!(debug_assertions) { "com.matthewyjiang.RazerCoolingPad.Devel" } else { "com.matthewyjiang.RazerCoolingPad" };
+    if !headless && !rune::single_instance(instance) {
+        eprintln!("razer-coolingpad-gui: already running; showed its window");
+        return;
+    }
+    let mut app = App::new(AppSpec::<State> {
         min_size: Some((520.0, 460.0)),
         setup: Some(setup),
         poll: Some(poll),
         scenes: &[("custom", |s| s.draft.curve[1].percent += 15.0)],
         ..AppSpec::new("Cooling Pad", (600.0, 540.0), init, view)
     });
+    if !headless {
+        let tray = tray::spawn(app.handle());
+        // Only a tray keeps the app alive without its window; it may sit there all session,
+        // so the GPU goes with the window.
+        if tray.is_some() {
+            app = app.keep_running().release_gpu_when_closed().on_close(on_close);
+            if std::env::args().any(|a| a == "--tray") {
+                app = app.windowless();
+            }
+        }
+        app = app.init(move || State { tray, ..init() });
+    }
+    app.run();
+}
+
+#[cfg(test)]
+pub(crate) fn test_presets() -> Vec<Preset> {
+    model::load_presets(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../curves")))
 }
 
 #[cfg(test)]
@@ -545,11 +654,58 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    fn preset(name: &str) -> Config {
+        test_presets().into_iter().find(|p| p.name == name).unwrap().config
+    }
+
+    #[test]
+    fn an_unedited_draft_follows_a_preset_set_elsewhere_and_an_edited_one_stays() {
+        let mut s = init();
+        (s.saved, s.draft) = (preset("balanced"), preset("balanced"));
+        s.set_saved(preset("silent"));
+        assert_eq!(s.draft, preset("silent"));
+
+        s.draft.curve[0].percent += 10.0;
+        let edited = s.draft.clone();
+        s.set_saved(preset("performance"));
+        assert_eq!((s.draft.clone(), s.saved.clone()), (edited, preset("performance")));
+    }
+
+    #[test]
+    fn a_preset_set_elsewhere_mid_drag_leaves_the_held_curve_alone() {
+        // Balanced has 5 points and Silent 4: swapping the curve under a drag on the last
+        // point would index past Silent's end.
+        let mut rt = Runtime::new(init(), view, (600.0, 540.0), Env::new(true, 1.0));
+        rt.update(|s, _| (s.saved, s.draft) = (preset("balanced"), preset("balanced")));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (x, y) = rt.find("point-4").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.set_saved(preset("silent")));
+        rt.pointer_move(x, y + 20.0);
+        rt.pointer_up(x, y + 20.0);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.draft.curve.len(), 5);
+        assert_eq!(rt.state.saved, preset("silent"));
+
+        // The other order: the curve changes between drawing point 4 and the press on it.
+        rt.update(|s, _| (s.saved, s.draft) = (preset("balanced"), preset("balanced")));
+        rt.frame(3.0 / 60.0);
+        let (x, y) = rt.find("point-4").unwrap();
+        rt.update(|s, _| s.set_saved(preset("silent")));
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 20.0);
+        rt.pointer_up(x, y + 20.0);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.draft, preset("silent"));
+    }
+
     #[test]
     fn a_dragged_curve_survives_trying_a_preset_and_reverts_to_the_saved_one() {
         let mut rt = Runtime::new(init(), view, (600.0, 540.0), Env::new(true, 1.0));
         rt.update(|s, _| {
-            s.presets = model::load_presets(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../curves")));
+            s.presets = test_presets();
             s.draft = s.presets[0].config.clone();
             s.saved = s.draft.clone();
         });

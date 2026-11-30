@@ -37,9 +37,9 @@ Requires:       libXi
 Recommends:     vulkan-loader
 
 %description
-A small window for the Razer Laptop Cooling Pad daemon: live temperature, preset
-picker and a draggable fan-curve editor. Changes go to your own config, which
-the daemon reloads, so nothing needs root.
+A small window and tray icon for the Razer Laptop Cooling Pad daemon: live
+temperature, preset picker and a draggable fan-curve editor. Changes go to
+your own config, which the daemon reloads, so nothing needs root.
 
 %prep
 %autosetup
