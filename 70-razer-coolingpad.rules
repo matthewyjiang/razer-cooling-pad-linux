@@ -1,0 +1,3 @@
+# Give the pad's hidraw nodes to the user at the seat, so the per-user daemon needs no root.
+# `uaccess` only works in rules ordered before 73-seat-late.rules, hence the 70- prefix.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0f43", TAG+="uaccess"

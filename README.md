@@ -11,7 +11,9 @@ This project talks to the pad over HID, so you can run custom curves without Raz
 - Temperature hysteresis to reduce unnecessary fan step-downs
 - Automatic reconnect after unplug/replug
 - Clean shutdown that releases control back to the pad
-- Included Arch and Fedora package files, systemd service, and preset management
+- Runs as your user: no root for the daemon, presets, or the GUI
+- Picks up config changes live, without a restart
+- Included Arch and Fedora package files, systemd user service, and preset management
 - Optional desktop GUI: live temperature, preset picker, and a draggable curve editor
 
 ## Hardware
@@ -34,15 +36,15 @@ makepkg -si
 That installs:
 
 - `razer-coolingpad` to `/usr/bin/razer-coolingpad`
-- the service to `/usr/lib/systemd/system/razer-coolingpad.service`
-- the udev rule to `/usr/lib/udev/rules.d/99-razer-coolingpad.rules`
+- the user service to `/usr/lib/systemd/user/razer-coolingpad.service`
+- the udev rule to `/usr/lib/udev/rules.d/70-razer-coolingpad.rules`
 - the default config to `/etc/razer-coolingpad-linux/config.json`
 - preset curves to `/usr/share/razer-coolingpad-linux/curves/`
 
-Enable the service after install:
+Enable the service for your user after install (no sudo):
 
 ```bash
-sudo systemctl enable --now razer-coolingpad.service
+systemctl --user enable --now razer-coolingpad.service
 ```
 
 ### Fedora
@@ -52,11 +54,15 @@ sudo dnf config-manager addrepo --from-repofile=https://repo.matthewyjiang.com/m
 sudo dnf install razer-coolingpad-linux
 ```
 
-The RPM installs the same files as the Arch package. Enable the service after install:
+The RPM installs the same files as the Arch package. Enable the service for your user after install:
 
 ```bash
-sudo systemctl enable --now razer-coolingpad.service
+systemctl --user enable --now razer-coolingpad.service
 ```
+
+### Upgrading from a system service
+
+Earlier releases ran the daemon as a root system service. Upgrading the package stops and disables it; enable the user service in its place with the command above. A config you edited in `/etc/razer-coolingpad-linux/config.json` keeps working: the daemon reads it until you write your own. If you installed the old udev rule by hand, remove `/etc/udev/rules.d/99-razer-coolingpad.rules`: it made the pad writable by every user.
 
 ### From source
 
@@ -70,7 +76,7 @@ Run commands in the project environment with `uv run`:
 
 ```bash
 uv run razer-coolingpad sensors
-sudo uv run razer-coolingpad
+uv run razer-coolingpad
 ```
 
 ### System dependency
@@ -90,19 +96,19 @@ sudo dnf install hidapi
 
 ## Permissions
 
-The Arch and Fedora packages install the udev rule automatically. If the pad was already connected, unplug and replug it after installing.
+Nothing runs as root. The udev rule tags the pad `uaccess`, so whoever is logged in at the seat can open it, and thermal sensors are readable by everyone. The daemon runs as a systemd user service while you're logged in; before that, the pad runs its own default speed. With fast user switching, a daemon that already has the pad open keeps it, so enable the service for one user only.
 
-For manual installs, either run the tool with `sudo` or install the included udev rule:
+The Arch and Fedora packages install the rule automatically. If the pad was already connected, unplug and replug it after installing. For manual installs, install the rule once (`uaccess` only works in rules ordered before `73-seat-late.rules`, hence the `70-` name):
 
 ```bash
-sudo install -Dm644 99-razer-coolingpad.rules /etc/udev/rules.d/99-razer-coolingpad.rules
+sudo install -Dm644 70-razer-coolingpad.rules /etc/udev/rules.d/70-razer-coolingpad.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
 ## GUI
 
-`razer-coolingpad-gui` is a small window for the running service. It shows the current temperature and fan speed, switches presets, and lets you drag the curve points. **Apply** writes the config through `pkexec razer-coolingpad apply-config`, which validates it, installs it to `/etc/razer-coolingpad-linux/config.json`, and restarts the service. If the service is stopped, **Start** next to its status starts it.
+`razer-coolingpad-gui` is a small window for the running service. It shows the current temperature and fan speed, switches presets, and lets you drag the curve points. **Apply** runs `razer-coolingpad apply-config` (or `preset set`), which validates the curve and writes your config, `~/.config/razer-coolingpad-linux/config.json`; the daemon picks it up within one poll interval. No password prompt. If the service is stopped, **Start** next to its status enables and starts it.
 
 It ships as its own package so the CLI stays a dependency-free Python script:
 
@@ -114,13 +120,13 @@ cd gui/arch && makepkg -si
 sudo dnf install razer-coolingpad-linux-gui
 ```
 
-The GUI is built with [Rune](https://github.com/anomalyco/rune) and needs Rust 1.99+ plus the Wayland and xkbcommon headers (`wayland-devel libxkbcommon-devel` on Fedora). To run it from a checkout against the in-tree CLI:
+The GUI is built with [Rune](https://github.com/anomalyco/rune) and needs Rust 1.99+ plus the Wayland and xkbcommon headers (`wayland-devel libxkbcommon-devel` on Fedora). To run it from the root of a checkout against the in-tree CLI, which both take presets from `curves/`:
 
 ```bash
 RAZER_COOLINGPAD_CLI="$PWD/razer-coolingpad" cargo run --manifest-path gui/Cargo.toml
 ```
 
-`RAZER_COOLINGPAD_CONFIG=path/to/config.json` points both the GUI and the CLI it runs at another config file. Set it together with `RAZER_COOLINGPAD_CLI` pointing at the in-tree script, which then takes presets from `curves/`. Applying still restarts the system service if it is running.
+`RAZER_COOLINGPAD_CONFIG=path/to/config.json` points the GUI, and the CLI it runs, at another config file; run the daemon on the same file with `./razer-coolingpad -c path/to/config.json -v` to see it react.
 
 ## Usage
 
@@ -128,7 +134,7 @@ RAZER_COOLINGPAD_CLI="$PWD/razer-coolingpad" cargo run --manifest-path gui/Cargo
 
 ```bash
 # Run the fan curve service in the foreground
-sudo razer-coolingpad
+razer-coolingpad
 
 # List thermal zones
 razer-coolingpad sensors
@@ -137,13 +143,13 @@ razer-coolingpad sensors
 razer-coolingpad status
 
 # Run with the packaged balanced preset
-sudo razer-coolingpad -c /usr/share/razer-coolingpad-linux/curves/balanced.json -v
+razer-coolingpad -c /usr/share/razer-coolingpad-linux/curves/balanced.json -v
 
 # Set a fixed RPM
-sudo razer-coolingpad set-rpm 2000
+razer-coolingpad set-rpm 2000
 
 # Release control back to the pad
-sudo razer-coolingpad off
+razer-coolingpad off
 
 # Generate a starter config
 razer-coolingpad generate-config > my-curve.json
@@ -152,7 +158,7 @@ razer-coolingpad generate-config > my-curve.json
 razer-coolingpad preset list
 razer-coolingpad preset current
 razer-coolingpad preset status
-sudo razer-coolingpad preset set balanced
+razer-coolingpad preset set balanced
 ```
 
 ### Global options
@@ -174,11 +180,11 @@ sudo razer-coolingpad preset set balanced
 | `set-rpm RPM` | Set a fixed speed and exit |
 | `off` | Release control and exit |
 | `generate-config` | Print a sample JSON config |
-| `apply-config FILE` | Validate a config, install it as the active config, and restart the service if needed |
+| `apply-config FILE` | Validate a config (`-` for stdin) and install it as your config |
 | `preset list` | List available presets |
 | `preset current` | Show the active preset |
 | `preset status` | Show live status using the active preset config |
-| `preset set NAME` | Copy a preset into the active config and restart the service if needed |
+| `preset set NAME` | Copy a preset into your config |
 
 ## Presets
 
@@ -188,7 +194,7 @@ Included presets live in `curves/` and are installed to `/usr/share/razer-coolin
 razer-coolingpad preset list
 razer-coolingpad preset current
 razer-coolingpad preset status
-sudo razer-coolingpad preset set balanced
+razer-coolingpad preset set balanced
 ```
 
 ### `silent.json`
@@ -250,14 +256,25 @@ Starts earlier and ramps harder.
 | `hysteresis` | Degrees C required before lowering fan speed |
 | `sensors` | `"auto"` or an array of sysfs temperature paths |
 
+## Config location
+
+The daemon and every command read the first of:
+
+1. `--config FILE`
+2. `~/.config/razer-coolingpad-linux/config.json` (`$XDG_CONFIG_HOME` if set), which `preset set`, `apply-config` and the GUI write
+3. `/etc/razer-coolingpad-linux/config.json`, the packaged default
+4. the built-in curve
+
+The daemon checks its config file every poll interval and reloads it when it changes, and logs which file it uses at startup. A file that fails to parse is reported in the journal and the previous config stays in use.
+
+The service gets its environment from the systemd user manager, not your shell. If you set `XDG_CONFIG_HOME` in a shell profile, also set it in `~/.config/environment.d/` so the daemon reads the same file.
+
 ## systemd service
 
-The included service reads `/etc/razer-coolingpad-linux/config.json`.
-
 ```bash
-sudo systemctl enable --now razer-coolingpad.service
-sudo systemctl status razer-coolingpad.service
-sudo journalctl -u razer-coolingpad.service -f
+systemctl --user enable --now razer-coolingpad.service
+systemctl --user status razer-coolingpad.service
+journalctl --user -u razer-coolingpad.service -f
 ```
 
 ## Troubleshooting
@@ -265,7 +282,7 @@ sudo journalctl -u razer-coolingpad.service -f
 ### Device not found
 
 - Check that `lsusb` shows `1532:0f43`
-- Make sure you have root or the udev rule applied
+- Make sure the udev rule is installed and you are logged in at the seat (`getfacl /dev/hidrawN` should list your user)
 - Close other software that may have claimed the device
 
 ### No temperatures available

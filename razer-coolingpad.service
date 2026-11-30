@@ -1,11 +1,15 @@
+# A user unit: enable it with `systemctl --user enable --now razer-coolingpad.service`.
+# It runs while you're logged in; before that the pad runs its own default speed.
 [Unit]
 Description=Razer Cooling Pad Fan Curve Controller
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/razer-coolingpad
+# Print to the journal as it happens rather than when Python's buffer fills.
+Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

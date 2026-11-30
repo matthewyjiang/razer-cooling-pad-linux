@@ -8,7 +8,7 @@ arch=('x86_64')
 url='https://github.com/matthewyjiang/razer-cooling-pad-linux'
 license=('MIT')
 # winit and fontconfig are dlopened, so namcap can't infer the window-system libraries.
-depends=("razer-coolingpad-linux>=$pkgver" 'polkit' 'gcc-libs' 'glibc' 'fontconfig'
+depends=("razer-coolingpad-linux>=$pkgver" 'gcc-libs' 'glibc' 'fontconfig'
          'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxi')
 optdepends=('vulkan-icd-loader: GPU rendering (draws on the CPU without it)')
 makedepends=('cargo')

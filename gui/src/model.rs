@@ -15,7 +15,8 @@ pub struct Point {
     pub percent: f32,
 }
 
-/// The daemon's JSON config (`/etc/razer-coolingpad-linux/config.json`).
+/// The daemon's JSON config (`~/.config/razer-coolingpad-linux/config.json`, else the
+/// packaged `/etc/razer-coolingpad-linux/config.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_curve")]

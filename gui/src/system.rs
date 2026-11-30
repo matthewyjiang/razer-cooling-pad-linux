@@ -1,27 +1,39 @@
-//! Everything outside the window: sysfs temperatures, the systemd service, and privileged
-//! writes, which go through `pkexec razer-coolingpad` so the CLI stays the one place that
-//! validates configs and restarts the service.
+//! Everything outside the window: sysfs temperatures, the daemon's systemd user service, and
+//! config changes, which go through `razer-coolingpad` so the CLI stays the one place that
+//! validates configs and decides where they're written. The daemon runs as this user and
+//! reloads its config when the file changes, so nothing here needs root.
 
 use crate::model::Config;
 use std::path::PathBuf;
 use std::process::Command;
 
 pub const SERVICE: &str = "razer-coolingpad.service";
-const DEFAULT_CONFIG: &str = "/etc/razer-coolingpad-linux/config.json";
+/// The packaged default the daemon runs until the user writes their own config.
+const SYSTEM_CONFIG: &str = "/etc/razer-coolingpad-linux/config.json";
 const DEFAULT_CURVES: &str = "/usr/share/razer-coolingpad-linux/curves";
 
-/// The active config file. `RAZER_COOLINGPAD_CONFIG` overrides it for development.
+/// The config the daemon runs, resolved as the CLI does: the user's
+/// (`$XDG_CONFIG_HOME/razer-coolingpad-linux/config.json`) once it exists, else the system
+/// default. `RAZER_COOLINGPAD_CONFIG` overrides it for development, as the CLI's `-c` does.
 pub fn config_path() -> PathBuf {
-    std::env::var_os("RAZER_COOLINGPAD_CONFIG").map_or_else(|| DEFAULT_CONFIG.into(), PathBuf::from)
+    if let Some(path) = std::env::var_os("RAZER_COOLINGPAD_CONFIG") {
+        return path.into();
+    }
+    let user = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .map(|base| base.join("razer-coolingpad-linux/config.json"));
+    user.filter(|p| p.exists()).unwrap_or_else(|| SYSTEM_CONFIG.into())
 }
 
-/// The packaged preset directory, or `./curves` when running from a checkout.
+/// The presets the CLI uses: those next to it in a checkout, else the packaged ones.
 pub fn curve_dir() -> PathBuf {
-    let packaged = PathBuf::from(DEFAULT_CURVES);
-    if packaged.is_dir() { packaged } else { PathBuf::from("curves") }
+    let checkout = cli_path().with_file_name("curves");
+    if checkout.is_dir() { checkout } else { DEFAULT_CURVES.into() }
 }
 
-/// The CLI to run as root. `RAZER_COOLINGPAD_CLI` overrides it for development.
+/// The CLI to run. `RAZER_COOLINGPAD_CLI` overrides it for development.
 fn cli_path() -> PathBuf {
     std::env::var_os("RAZER_COOLINGPAD_CLI").map_or_else(|| "/usr/bin/razer-coolingpad".into(), PathBuf::from)
 }
@@ -50,7 +62,7 @@ pub fn max_temp(paths: &[String]) -> Option<f32> {
         .reduce(f32::max)
 }
 
-/// What `systemctl is-active` says about the daemon.
+/// What `systemctl --user is-active` says about the daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     Active,
@@ -61,7 +73,7 @@ pub enum Service {
 }
 
 pub fn service() -> Service {
-    let out = Command::new("systemctl").args(["is-active", SERVICE]).output();
+    let out = Command::new("systemctl").args(["--user", "is-active", SERVICE]).output();
     match out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).as_deref() {
         Ok("active" | "reloading" | "refreshing") => Service::Active,
         Ok("activating") => Service::Activating,
@@ -76,51 +88,59 @@ pub fn pad_connected() -> bool {
     entries.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().to_ascii_uppercase().contains(":1532:0F43."))
 }
 
-/// A change that needs root.
+/// A change to the daemon or what it runs.
 pub enum Action {
     /// `razer-coolingpad preset set NAME`, so `preset current` still names it.
     Preset(String),
     /// `razer-coolingpad apply-config -` for an edited curve, the JSON on stdin.
     Config(Config),
-    /// `systemctl enable --now` the daemon.
+    /// `systemctl --user enable --now` the daemon.
     StartService,
 }
 
-/// Run `action` through pkexec (blocking: call it off the UI thread). Ok holds a short
-/// success message; Err a one-line reason.
+/// Carry out `action` (blocking: call it off the UI thread). Ok holds a short success
+/// message; Err a one-line reason.
 pub fn run(action: Action) -> Result<String, String> {
-    if !matches!(action, Action::StartService)
-        && let Some(problem) = cli_problem()
-    {
-        return Err(problem);
-    }
-    let mut cmd = Command::new("pkexec");
     let mut stdin = None;
-    match &action {
+    let cmd = match &action {
         Action::StartService => {
-            cmd.args(["systemctl", "enable", "--now", SERVICE]);
+            let mut cmd = Command::new("systemctl");
+            cmd.args(["--user", "enable", "--now", SERVICE]);
+            cmd
         }
         Action::Preset(name) => {
-            cli_args(&mut cmd).args(["preset", "set", name]);
+            let mut cmd = cli();
+            cmd.args(["preset", "set", name]);
+            cmd
         }
         Action::Config(config) => {
-            // Piped rather than written to /tmp, so no other user can swap the file root reads.
             let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
             stdin = Some(json + "\n");
-            cli_args(&mut cmd).args(["apply-config", "-"]);
+            let mut cmd = cli();
+            cmd.args(["apply-config", "-"]);
+            cmd
         }
+    };
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let out = spawn_with_stdin(cmd, stdin).map_err(|e| format!("couldn't run {program}: {e}"))?;
+    if !out.status.success() {
+        return Err(failure_reason(&String::from_utf8_lossy(&out.stderr)));
     }
-    let out = spawn_with_stdin(cmd, stdin).map_err(|e| format!("couldn't run pkexec: {e}"))?;
-    match out.status.code() {
-        Some(0) => Ok(match action {
-            Action::StartService => "Service started".into(),
-            _ if service() == Service::Active => "Applied".into(),
-            _ => "Saved. Start the service to apply it".into(),
-        }),
-        // pkexec exits 126 when the user dismisses the prompt.
-        Some(126) => Err("Authorization cancelled".into()),
-        _ => Err(failure_reason(&String::from_utf8_lossy(&out.stderr))),
+    Ok(match action {
+        Action::StartService => "Service started".into(),
+        // The daemon notices the new file within one poll interval.
+        _ if service() == Service::Active => "Applied".into(),
+        _ => "Saved. Start the service to apply it".into(),
+    })
+}
+
+/// The CLI and, when overridden, its `-c` config path.
+fn cli() -> Command {
+    let mut cmd = Command::new(cli_path());
+    if let Some(path) = std::env::var_os("RAZER_COOLINGPAD_CONFIG") {
+        cmd.arg("-c").arg(path);
     }
+    cmd
 }
 
 fn spawn_with_stdin(mut cmd: Command, input: Option<String>) -> std::io::Result<std::process::Output> {
@@ -132,34 +152,14 @@ fn spawn_with_stdin(mut cmd: Command, input: Option<String>) -> std::io::Result<
         .stderr(Stdio::piped())
         .spawn()?;
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
-        // pkexec holds stdin until the prompt is answered; a cancelled prompt closes it early.
+        // A CLI that fails before reading closes the pipe early; its stderr says why.
         let _ = pipe.write_all(input.as_bytes());
     }
     child.wait_with_output()
 }
 
-/// Why the CLI can't be run, checked before pkexec asks for a password it would waste.
-fn cli_problem() -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = cli_path();
-    match std::fs::metadata(&path) {
-        Err(_) => Some(format!("{} not found", path.display())),
-        Ok(m) if m.permissions().mode() & 0o111 == 0 => Some(format!("{} is not executable", path.display())),
-        Ok(_) => None,
-    }
-}
-
-/// The CLI and, when overridden, its `-c` config path.
-fn cli_args(cmd: &mut Command) -> &mut Command {
-    cmd.arg(cli_path());
-    if std::env::var_os("RAZER_COOLINGPAD_CONFIG").is_some() {
-        cmd.arg("-c").arg(config_path());
-    }
-    cmd
-}
-
 /// The line of a failed command's stderr worth showing: the last `Error…` line (the CLI's own
-/// errors, pkexec's "Not authorized") or else the last line (a traceback's exception).
+/// errors) or else the last line (systemctl's reason, a traceback's exception).
 fn failure_reason(stderr: &str) -> String {
     let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines().rfind(|l| l.starts_with("Error")).or_else(|| lines().next_back());
@@ -172,9 +172,9 @@ mod tests {
 
     #[test]
     fn shows_the_error_line_rather_than_trailing_noise() {
-        let pkexec = "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n";
-        assert_eq!(failure_reason(pkexec), "Error executing command as another user: Not authorized");
         assert_eq!(failure_reason("Error: unknown preset: loud\n"), "unknown preset: loud");
         assert_eq!(failure_reason("Traceback (most recent call last):\n  ...\nKeyError: 'percent'\n"), "KeyError: 'percent'");
+        assert_eq!(failure_reason("Failed to enable unit: Unit file razer-coolingpad.service does not exist.\n"),
+            "Failed to enable unit: Unit file razer-coolingpad.service does not exist.");
     }
 }

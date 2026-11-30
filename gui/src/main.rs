@@ -1,5 +1,6 @@
 //! Desktop GUI for the Razer Laptop Cooling Pad: live temperature, a preset picker and a
-//! draggable fan-curve editor. Changes are applied through `pkexec razer-coolingpad`.
+//! draggable fan-curve editor. Applying runs `razer-coolingpad` to write the user's config,
+//! which the daemon reloads.
 //! `cargo run` opens the window; `cargo run -- --snap gui.png` renders it headless.
 
 #![forbid(unsafe_code)]
@@ -29,7 +30,7 @@ const FIGURE: TextStyle = TextStyle::new(20.0, 500.0).features("'tnum' 1");
 enum Msg {
     /// Once a second: the hottest sensor, the daemon's state and whether the pad is plugged in.
     Live { temp: Option<f32>, service: Service, pad: bool },
-    /// A pkexec action finished.
+    /// A `system::Action` finished.
     Done(Result<String, String>),
 }
 
@@ -64,7 +65,7 @@ impl State {
         self.draft != self.saved
     }
 
-    /// Run a privileged action on a thread; its result lands in `poll`.
+    /// Run an action on a thread; its result lands in `poll`.
     fn start(&mut self, action: system::Action) {
         self.busy = true;
         self.notice = None;
@@ -145,7 +146,7 @@ fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
             }
             Msg::Done(result) => {
                 s.busy = false;
-                // Even a failed apply may have written the file (a restart can fail after).
+                // Re-read the config file; the daemon follows it unless it rejects the file.
                 match Config::load(&system::config_path()) {
                     Ok(config) => s.saved = config,
                     Err(e) => s.notice = Some(Err(e)),
