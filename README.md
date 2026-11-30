@@ -110,6 +110,8 @@ sudo udevadm trigger
 
 `razer-coolingpad-gui` is a small window for the running service. It shows the current temperature and fan speed, switches presets, and lets you drag the curve points. **Apply** runs `razer-coolingpad apply-config` (or `preset set`), which validates the curve and writes your config, `~/.config/razer-coolingpad-linux/config.json`; the daemon picks it up within one poll interval. No password prompt. If the service is stopped, **Start** next to its status enables and starts it.
 
+It also puts an icon in the system tray: the fan curve, tinted by the current temperature. Its menu shows the temperature and fan speed, switches presets, starts the service when it's stopped, and toggles **Start at login**, which adds an autostart entry that runs `razer-coolingpad-gui --tray` (tray only, no window). Clicking the icon opens the window, and closing the window leaves the app in the tray; **Quit** in the menu exits. Launching the app again while it runs brings up the running one's window. The tray needs a panel that shows StatusNotifierItems (KDE, waybar and most bars; GNOME needs the AppIndicator extension); without one, closing the window quits.
+
 It ships as its own package so the CLI stays a dependency-free Python script:
 
 ```bash

@@ -19,12 +19,58 @@ pub fn config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("RAZER_COOLINGPAD_CONFIG") {
         return path.into();
     }
-    let user = std::env::var_os("XDG_CONFIG_HOME")
+    let user = config_home().map(|base| base.join("razer-coolingpad-linux/config.json"));
+    user.filter(|p| p.exists()).unwrap_or_else(|| SYSTEM_CONFIG.into())
+}
+
+/// `$XDG_CONFIG_HOME`, else `~/.config`.
+fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-        .map(|base| base.join("razer-coolingpad-linux/config.json"));
-    user.filter(|p| p.exists()).unwrap_or_else(|| SYSTEM_CONFIG.into())
+}
+
+/// The XDG autostart entry that starts the GUI in the tray at login.
+fn autostart_path() -> Option<PathBuf> {
+    config_home().map(|base| base.join("autostart/razer-coolingpad-gui.desktop"))
+}
+
+const AUTOSTART: &str = "[Desktop Entry]
+Type=Application
+Name=Cooling Pad
+Comment=Fan curve controller in the system tray
+Exec=razer-coolingpad-gui --tray
+Icon=razer-coolingpad-gui
+Terminal=false
+";
+
+/// Whether the autostart entry exists and isn't switched off (desktop settings panels disable
+/// an entry in place with `Hidden=true` or `X-GNOME-Autostart-enabled=false`).
+pub fn autostart() -> bool {
+    let Some(entry) = autostart_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return false };
+    !entry.lines().map(str::trim).any(|l| l == "Hidden=true" || l == "X-GNOME-Autostart-enabled=false")
+}
+
+/// Add or remove the autostart entry.
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let path = autostart_path().ok_or("no home directory for the autostart entry")?;
+    let result = if on {
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, AUTOSTART))
+    } else {
+        std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    };
+    result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Whether a tray host (a panel or bar that shows StatusNotifierItems) runs, so closing the
+/// window can leave the app in the tray rather than nowhere.
+pub fn tray_host() -> bool {
+    let out = Command::new("busctl")
+        .args(["--user", "get-property", "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"])
+        .args(["org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered"])
+        .output();
+    out.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "b true")
 }
 
 /// The presets the CLI uses: those next to it in a checkout, else the packaged ones.
