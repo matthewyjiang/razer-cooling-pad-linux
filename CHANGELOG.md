@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/matthewyjiang/razer-cooling-pad-linux/compare/v0.4.0...v0.5.0) (2026-11-30)
+
+
+### Features
+
+* **gui:** add a system tray icon with live temperature and preset switching ([443ffce](https://github.com/matthewyjiang/razer-cooling-pad-linux/commit/443ffceed3f6db1bdd6bc8bbeffe6791b85637ba))
+
 ## [0.4.0](https://github.com/matthewyjiang/razer-cooling-pad-linux/compare/v0.3.0...v0.4.0) (2026-11-30)
 
 
